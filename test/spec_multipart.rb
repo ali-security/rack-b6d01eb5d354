@@ -366,6 +366,69 @@ describe Rack::Multipart do
     wr.close
   end
 
+  it "parses when the MIME head terminator straddles the BUFSIZE boundary" do
+    boundary = '------WebKitFormBoundaryysVLFAjttLkewYBx'
+
+    data = StringIO.new
+    data.write("--#{boundary}")
+    data.write("\r\n")
+
+    data.write('content-disposition: form-data; name="a"')
+    data.write("\r\n")
+    data.write("\r\n")
+    # Fill to the end of the first 1MB chunk so the header's `\r\n` is in the next chunk.
+    data.write("0" * (1024 * 1024 - 174))
+    data.write("\r\n")
+    data.write("--#{boundary}")
+    data.write("\r\n")
+    data.write('content-disposition: form-data; name="b"')
+    # First 1MB chunk separator is here
+    data.write("\r\n")
+    data.write("\r\n")
+    data.write("0" * (1024 * 1024 - 88))
+    data.write("\r\n")
+    data.write("--#{boundary}")
+    data.write("\r\n")
+    data.write('content-disposition: form-data; name="c"')
+    # Second 1MB chunk separator is here
+    data.write("\r\n")
+    data.write("\r\n")
+    data.write("hello")
+    data.write("\r\n")
+    data.write("--#{boundary}--\r\n")
+    data.rewind
+
+    fixture = {
+      "CONTENT_TYPE" => "multipart/form-data; boundary=#{boundary}",
+      "CONTENT_LENGTH" => data.length.to_s,
+      :input => data,
+    }
+
+    env = Rack::MockRequest.env_for '/', fixture
+    Rack::Multipart.parse_multipart(env).keys.must_equal(["a", "b", "c"])
+  end
+
+  { "inside a MIME head" => 10, "at the start of a MIME body" => 0 }.each do |position, offset|
+    it "does not retain parsed parts when reads end #{position}" do
+      boundary = "AaB03x"
+      bufsize = 1024
+      delimiter = "\r\n--#{boundary}\r\n"
+      names = ("a00".."a63").to_a
+      heads = names.map { |name| %(content-disposition: form-data; name="#{name}"\r\n\r\n) }
+      body = "0" * (bufsize - delimiter.bytesize - heads.first.bytesize)
+
+      # Each part is one read long, so each read ends `offset` bytes before a body
+      data = "x" * (bufsize - delimiter.bytesize - heads.first.bytesize + offset)
+      heads.each { |head| data << delimiter << head << body }
+      data << "\r\n--#{boundary}--\r\n"
+
+      parser = Rack::Multipart::Parser.new(boundary, Rack::Multipart::Parser::TEMPFILE_FACTORY, bufsize, Rack::Utils.default_query_parser)
+      parser.parse(StringIO.new(data))
+      parser.result.params.keys.must_equal names
+      parser.instance_variable_get(:@sbuf).string.bytesize.must_be :<, 2 * bufsize
+    end
+  end
+
   it "rejects excessive buffered mime data size in a single parameter" do
     rd, wr = IO.pipe
     def rd.rewind; end
